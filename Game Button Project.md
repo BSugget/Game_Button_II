@@ -178,6 +178,12 @@ Proof of concempt and core functionality developement.
   - Referee remains subscribed (no immediate unsubscribe).
   - Button resumes advertising after disconnect.
 
+  **Implementation notes**
+  - The Button advertises the 128-bit Game Button service UUID in the advertising payload (`UUID128_ALL`).
+  - The Referee matches the UUID in scan reports, connects, discovers the service, discovers the PRESS characteristic, discovers the CCC descriptor, then subscribes.
+  - Advertising restart is deferred (work item + retry) to avoid transient `-ENOMEM` immediately after disconnect.
+  - Logging/console: Referee uses USB CDC ACM; Button uses RTT to avoid UART/DTR blocking.
+
 #### Stage 2. Central referee with multiple buttons - two for testing
 
   Confirm the ability to set the number of buttons, sucessfully identify buttons and sucessfully identify the first button pressed (fastest finger).
