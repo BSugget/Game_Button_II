@@ -1,39 +1,30 @@
-.. zephyr:code-sample:: usb-cdc-acm-console
-   :name: Console over USB CDC ACM
-   :relevant-api: usbd_api uart_interface
+Bluetooth LE Game Button (Zephyr / nRF Connect SDK)
+===============================================
 
-   Output "Hello World!" to the console over USB CDC ACM.
+This workspace contains Phase 1 / Stage 1 of the “Game Button” project:
 
-Overview
-********
+- Button role (BLE peripheral): advertises a custom 128-bit GATT service and notifies on press.
+- Referee role (BLE central): scans for that service, connects, discovers GATT, subscribes, and prints press events.
 
-This example application shows how to use the CDC ACM UART provided by the new
-experimental USB device stack as a serial backend for the console.
+Both roles are built from the same codebase and selected via Kconfig overlay:
 
-Requirements
-************
+- conf/button.conf
+- conf/referee.conf
 
-This project requires an experimental USB device driver (UDC API).
+Documentation
+*************
 
-Building and Running
-********************
+See the project notes in Game Button Project.md (Phase 1 → Stage 1).
 
-This sample can be built for multiple boards, in this example we will build it
-for the reel_board board:
+Quick build (examples)
+**********************
 
-.. zephyr-app-commands::
-   :zephyr-app: samples/subsys/usb/console
-   :board: reel_board
-   :goals: flash
-   :compact:
+Referee (central) on Raytac MDBT50Q breakout::
 
-Plug the board into a host device, for sample, a PC running Linux OS.
-The board will be detected as a CDC ACM serial device. To see the console output
-from the sample, use a command similar to :command:`minicom -D /dev/ttyACM1`.
+  west build -b raytac_mdbt50q_db_40n -d build_referee -p auto -- -DEXTRA_CONF_FILE=conf/referee.conf
+  west flash -d build_referee
 
-.. code-block:: console
+Button (peripheral) on nRF52840 DK::
 
-   Hello World! arm
-   Hello World! arm
-   Hello World! arm
-   Hello World! arm
+  west build -b nrf52840dk/nrf52840 -d build_button -p auto -- -DEXTRA_CONF_FILE=conf/button.conf
+  west flash -d build_button

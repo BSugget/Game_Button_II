@@ -1,0 +1,23 @@
+# Game Button Configuration Options
+
+config GAME_BUTTON_ROLE_REFEREE
+	bool "Enable Referee (Central) role"
+	help
+	  Build the firmware as a referee/central device that scans
+	  for and connects to button peripherals.
+
+config GAME_BUTTON_ROLE_BUTTON
+	bool "Enable Button (Peripheral) role"
+	help
+	  Build the firmware as a button/peripheral device that
+	  advertises and sends press notifications.
+
+config GAME_BUTTON_ID
+	int "Button ID"
+	default 1
+	range 1 255
+	depends on GAME_BUTTON_ROLE_BUTTON
+	help
+	  Unique identifier for this button (1-255).
+
+source "Kconfig.zephyr"
