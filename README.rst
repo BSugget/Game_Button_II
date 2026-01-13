@@ -28,3 +28,21 @@ Button (peripheral) on nRF52840 DK::
 
   west build -b nrf52840dk/nrf52840 -d build_button -p auto -- -DEXTRA_CONF_FILE=conf/button.conf
   west flash -d build_button
+
+Phase 1 / Stage 2 (two distinct buttons)
+***************************************
+
+Build two button firmwares with different identities (ID + device name) by
+adding an additional config fragment:
+
+Button #1::
+
+  west build -b <your_button_board> -d build_button_red -p auto -- -DEXTRA_CONF_FILE="conf/button.conf;conf/button_red.conf"
+
+Button #2::
+
+  west build -b <your_button_board> -d build_button_blue -p auto -- -DEXTRA_CONF_FILE="conf/button.conf;conf/button_blue.conf"
+
+Referee (connects to 2 buttons)::
+
+  west build -b <your_referee_board> -d build_referee -p auto -- -DEXTRA_CONF_FILE=conf/referee.conf

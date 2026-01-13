@@ -11,6 +11,8 @@
   - [Development Environement](#development-environement)
     - [IDE](#ide)
     - [Firmware Tools](#firmware-tools)
+      - [Toolchain Path](#toolchain-path)
+      - [West Path](#west-path)
   - [Hardware](#hardware)
     - [IO Configuration](#io-configuration)
     - [Power Cycle](#power-cycle)
@@ -82,6 +84,14 @@ Visual Studio Code
 ### Firmware Tools
 
 nRF Connect Toolchain and SDK V3.2.1
+
+The nRF Connect extension in vscode uses nRF Terminal for command line and GUI build/flash.  The path to the last used toolchain version in held within the nRF Terminal environment.  When using powershell or other command line tool, the nRF Toolchain path is NOT in the Windows sytem path. See [Toolchain Path](#toolchain-path) and [West Path](#west-path) for paths.
+
+#### Toolchain Path
+C:\ncs\toolchains\66cdf9b75e\
+
+#### West Path
+C:\ncs\toolchains\66cdf9b75e\opt\bin\Scripts
 
 ## Hardware
 

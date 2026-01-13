@@ -16,6 +16,8 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/logging/log.h>
 
+#include <string.h>
+
 LOG_MODULE_REGISTER(game_button, LOG_LEVEL_INF);
 
 /* Game Button Service UUID: 80370000-c9a4-4eba-8199-4156c55b18f2 */
@@ -82,7 +84,12 @@ static int start_button_advertising(void)
 		BT_GAP_ADV_FAST_INT_MAX_2,
 		NULL);
 
-	return bt_le_adv_start(&adv_param, ad, ARRAY_SIZE(ad), NULL, 0);
+	const char *name = bt_get_name();
+	struct bt_data sd[] = {
+		BT_DATA(BT_DATA_NAME_COMPLETE, name, strlen(name)),
+	};
+
+	return bt_le_adv_start(&adv_param, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
 }
 
 static void adv_restart_work_handler(struct k_work *work);
@@ -215,7 +222,29 @@ static int setup_button_peripheral(void)
 /* ========== REFEREE (CENTRAL) IMPLEMENTATION ========== */
 
 static atomic_t scan_reports;
-static struct bt_conn *referee_conn;
+
+#ifndef CONFIG_GAME_BUTTON_MAX_BUTTONS
+#define CONFIG_GAME_BUTTON_MAX_BUTTONS 2
+#endif
+
+struct button_peer {
+	bool in_use;
+	bool connecting;
+	struct bt_conn *conn;
+	bt_addr_le_t addr;
+
+	struct bt_gatt_subscribe_params subscribe_params;
+	struct bt_gatt_discover_params discover_svc_params;
+	struct bt_gatt_discover_params discover_chrc_params;
+	struct bt_gatt_discover_params discover_desc_params;
+
+	uint16_t svc_start_handle;
+	uint16_t svc_end_handle;
+	uint16_t press_value_handle;
+};
+
+static struct button_peer peers[CONFIG_GAME_BUTTON_MAX_BUTTONS];
+static bool scanning;
 
 /* Service UUID bytes as they appear in advertising data (little-endian). */
 static const uint8_t game_button_service_uuid[] = { BT_UUID_GAME_BUTTON_SERVICE_VAL };
@@ -224,6 +253,14 @@ static uint8_t notify_cb(struct bt_conn *conn,
 			 struct bt_gatt_subscribe_params *params,
 			 const void *data, uint16_t length)
 {
+	struct button_peer *peer = NULL;
+	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
+		if (peers[i].in_use && &peers[i].subscribe_params == params) {
+			peer = &peers[i];
+			break;
+		}
+	}
+
 	if (!data) {
 		struct bt_conn_info info;
 		int info_err = bt_conn_get_info(conn, &info);
@@ -235,6 +272,9 @@ static uint8_t notify_cb(struct bt_conn *conn,
 			       params->value_handle, params->ccc_handle);
 		}
 		params->value_handle = 0U;
+		if (peer) {
+			peer->press_value_handle = 0U;
+		}
 		return BT_GATT_ITER_STOP;
 	}
 
@@ -244,29 +284,108 @@ static uint8_t notify_cb(struct bt_conn *conn,
 	}
 
 	const struct press_notification *press = data;
-	printk(">>> PRESS: id=%d seq=%d uptime_ms=%u\n",
-	       press->button_id, press->seq, press->uptime_ms);
+	char addr_str[BT_ADDR_LE_STR_LEN] = {0};
+	bt_addr_le_to_str(bt_conn_get_dst(conn), addr_str, sizeof(addr_str));
+	const char *label = "UNKNOWN";
+	if (press->button_id == 1) {
+		label = CONFIG_GAME_BUTTON_ID1_LABEL;
+	} else if (press->button_id == 2) {
+		label = CONFIG_GAME_BUTTON_ID2_LABEL;
+	}
+	printk(">>> PRESS from %s: id=%d (%s) seq=%d uptime_ms=%u\n",
+	       addr_str, press->button_id, label, press->seq, press->uptime_ms);
 
 	return BT_GATT_ITER_CONTINUE;
 }
 
-static struct bt_gatt_subscribe_params subscribe_params = {
-	.notify = notify_cb,
-	.value = BT_GATT_CCC_NOTIFY,
-};
-
 static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
 			 struct net_buf_simple *ad);
 
-static struct bt_gatt_discover_params discover_svc_params;
-static struct bt_gatt_discover_params discover_chrc_params;
-static struct bt_gatt_discover_params discover_desc_params;
+static struct button_peer *peer_for_conn(struct bt_conn *conn)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
+		if (peers[i].in_use && peers[i].conn == conn) {
+			return &peers[i];
+		}
+	}
+	return NULL;
+}
 
-static uint16_t svc_start_handle;
-static uint16_t svc_end_handle;
-static uint16_t press_value_handle;
+static struct button_peer *peer_for_addr(const bt_addr_le_t *addr)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
+		if (peers[i].in_use && bt_addr_le_cmp(&peers[i].addr, addr) == 0) {
+			return &peers[i];
+		}
+	}
+	return NULL;
+}
 
-static void restart_referee_scan(void)
+static struct button_peer *peer_for_discover_params(struct bt_gatt_discover_params *params)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
+		if (!peers[i].in_use) {
+			continue;
+		}
+		if (params == &peers[i].discover_svc_params ||
+		    params == &peers[i].discover_chrc_params ||
+		    params == &peers[i].discover_desc_params) {
+			return &peers[i];
+		}
+	}
+	return NULL;
+}
+
+static size_t connected_peer_count(void)
+{
+	size_t count = 0;
+	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
+		if (peers[i].in_use && peers[i].conn && !peers[i].connecting) {
+			count++;
+		}
+	}
+	return count;
+}
+
+static bool has_free_peer_slot(void)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
+		if (!peers[i].in_use) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static struct button_peer *alloc_peer_slot(const bt_addr_le_t *addr)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
+		if (!peers[i].in_use) {
+			memset(&peers[i], 0, sizeof(peers[i]));
+			peers[i].in_use = true;
+			peers[i].connecting = true;
+			peers[i].addr = *addr;
+			peers[i].subscribe_params.notify = notify_cb;
+			peers[i].subscribe_params.value = BT_GATT_CCC_NOTIFY;
+			return &peers[i];
+		}
+	}
+	return NULL;
+}
+
+static void free_peer_slot(struct button_peer *peer)
+{
+	if (!peer) {
+		return;
+	}
+	if (peer->conn) {
+		bt_conn_unref(peer->conn);
+		peer->conn = NULL;
+	}
+	memset(peer, 0, sizeof(*peer));
+}
+
+static void start_referee_scan(void)
 {
 	struct bt_le_scan_param scan_param = {
 		.type = BT_LE_SCAN_TYPE_ACTIVE,
@@ -275,7 +394,27 @@ static void restart_referee_scan(void)
 		.window = BT_GAP_SCAN_FAST_WINDOW,
 	};
 
-	bt_le_scan_start(&scan_param, device_found);
+	int err = bt_le_scan_start(&scan_param, device_found);
+	if (err) {
+		printk("Scan start failed (err %d)\n", err);
+		return;
+	}
+	scanning = true;
+}
+
+static void maybe_scan_for_more(void)
+{
+	if (scanning) {
+		return;
+	}
+	if (!has_free_peer_slot()) {
+		return;
+	}
+	if (connected_peer_count() >= CONFIG_GAME_BUTTON_MAX_BUTTONS) {
+		return;
+	}
+
+	start_referee_scan();
 }
 
 static uint8_t discover_func(struct bt_conn *conn,
@@ -283,14 +422,19 @@ static uint8_t discover_func(struct bt_conn *conn,
 			     struct bt_gatt_discover_params *params)
 {
 	int err;
+	struct button_peer *peer = peer_for_discover_params(params);
+	if (!peer) {
+		printk("Discovery callback for unknown peer\n");
+		return BT_GATT_ITER_STOP;
+	}
 
 	if (!attr) {
 		printk("Discovery complete (type=%u)\n", params->type);
-		if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC && press_value_handle == 0U) {
+		if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC && peer->press_value_handle == 0U) {
 			printk("PRESS characteristic not found; disconnecting\n");
 			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		}
-		if (params->type == BT_GATT_DISCOVER_DESCRIPTOR && subscribe_params.ccc_handle == 0U) {
+		if (params->type == BT_GATT_DISCOVER_DESCRIPTOR && peer->subscribe_params.ccc_handle == 0U) {
 			printk("CCC descriptor not found; disconnecting\n");
 			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		}
@@ -309,19 +453,19 @@ static uint8_t discover_func(struct bt_conn *conn,
 			return BT_GATT_ITER_STOP;
 		}
 
-		svc_start_handle = attr->handle;
-		svc_end_handle = svc->end_handle;
-		press_value_handle = 0U;
-		subscribe_params.ccc_handle = 0U;
-		subscribe_params.value_handle = 0U;
+		peer->svc_start_handle = attr->handle;
+		peer->svc_end_handle = svc->end_handle;
+		peer->press_value_handle = 0U;
+		peer->subscribe_params.ccc_handle = 0U;
+		peer->subscribe_params.value_handle = 0U;
 
-		discover_chrc_params.uuid = NULL; /* discover all characteristics; filter by UUID */
-		discover_chrc_params.func = discover_func;
-		discover_chrc_params.start_handle = svc_start_handle + 1;
-		discover_chrc_params.end_handle = svc_end_handle;
-		discover_chrc_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
+		peer->discover_chrc_params.uuid = NULL; /* discover all characteristics; filter by UUID */
+		peer->discover_chrc_params.func = discover_func;
+		peer->discover_chrc_params.start_handle = peer->svc_start_handle + 1;
+		peer->discover_chrc_params.end_handle = peer->svc_end_handle;
+		peer->discover_chrc_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
 
-		err = bt_gatt_discover(conn, &discover_chrc_params);
+		err = bt_gatt_discover(conn, &peer->discover_chrc_params);
 		if (err) {
 			printk("Characteristic discovery start failed (err %d)\n", err);
 			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -340,17 +484,17 @@ static uint8_t discover_func(struct bt_conn *conn,
 			return BT_GATT_ITER_CONTINUE;
 		}
 
-		press_value_handle = chrc->value_handle;
-		printk("Found PRESS characteristic: value_handle=%u\n", press_value_handle);
+		peer->press_value_handle = chrc->value_handle;
+		printk("Found PRESS characteristic: value_handle=%u\n", peer->press_value_handle);
 
 		/* Now find CCC descriptor explicitly. */
-		discover_desc_params.uuid = BT_UUID_GATT_CCC;
-		discover_desc_params.func = discover_func;
-		discover_desc_params.start_handle = press_value_handle + 1;
-		discover_desc_params.end_handle = svc_end_handle;
-		discover_desc_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
+		peer->discover_desc_params.uuid = BT_UUID_GATT_CCC;
+		peer->discover_desc_params.func = discover_func;
+		peer->discover_desc_params.start_handle = peer->press_value_handle + 1;
+		peer->discover_desc_params.end_handle = peer->svc_end_handle;
+		peer->discover_desc_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
 
-		err = bt_gatt_discover(conn, &discover_desc_params);
+		err = bt_gatt_discover(conn, &peer->discover_desc_params);
 		if (err) {
 			printk("Descriptor discovery start failed (err %d)\n", err);
 			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -364,15 +508,15 @@ static uint8_t discover_func(struct bt_conn *conn,
 			return BT_GATT_ITER_CONTINUE;
 		}
 
-		subscribe_params.notify = notify_cb;
-		subscribe_params.value = BT_GATT_CCC_NOTIFY;
-		subscribe_params.value_handle = press_value_handle;
-		subscribe_params.ccc_handle = attr->handle;
+		peer->subscribe_params.notify = notify_cb;
+		peer->subscribe_params.value = BT_GATT_CCC_NOTIFY;
+		peer->subscribe_params.value_handle = peer->press_value_handle;
+		peer->subscribe_params.ccc_handle = attr->handle;
 
 		printk("Subscribing: value_handle=%u ccc_handle=%u\n",
-		       subscribe_params.value_handle, subscribe_params.ccc_handle);
+		       peer->subscribe_params.value_handle, peer->subscribe_params.ccc_handle);
 
-		err = bt_gatt_subscribe(conn, &subscribe_params);
+		err = bt_gatt_subscribe(conn, &peer->subscribe_params);
 		if (err && err != -EALREADY) {
 			printk("Subscribe failed (err %d)\n", err);
 			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -431,16 +575,29 @@ static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
 
 	printk("Found Game Button: %s (RSSI %d)\n", addr_str, rssi);
 
-	/* Stop scanning */
+	if (peer_for_addr(addr)) {
+		/* Already tracked (connecting/connected). */
+		return;
+	}
+	if (connected_peer_count() >= CONFIG_GAME_BUTTON_MAX_BUTTONS) {
+		return;
+	}
+	if (!has_free_peer_slot()) {
+		return;
+	}
+
+	/* Stop scanning while we initiate a connection (keeps logic simple/reliable). */
 	err = bt_le_scan_stop();
 	if (err) {
 		printk("Stop scan failed (err %d)\n", err);
 		return;
 	}
+	scanning = false;
 
-	/* Connect to the device */
-	if (referee_conn != NULL) {
-		/* Already connecting/connected; ignore additional advertisements. */
+	struct button_peer *peer = alloc_peer_slot(addr);
+	if (!peer) {
+		printk("No peer slot available\n");
+		maybe_scan_for_more();
 		return;
 	}
 
@@ -449,12 +606,13 @@ static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
 				BT_LE_CONN_PARAM_DEFAULT, &conn);
 	if (err) {
 		printk("Create connection failed (err %d)\n", err);
+		free_peer_slot(peer);
 		/* Restart scanning */
-		restart_referee_scan();
+		maybe_scan_for_more();
 		return;
 	}
 
-	referee_conn = conn;
+	peer->conn = conn;
 	printk("Connecting...\n");
 }
 
@@ -466,31 +624,36 @@ static void referee_connected(struct bt_conn *conn, uint8_t err)
 
 	if (err) {
 		printk("Failed to connect to %s (err %d)\n", addr, err);
-		if (referee_conn) {
-			bt_conn_unref(referee_conn);
-			referee_conn = NULL;
-		}
+		struct button_peer *peer = peer_for_conn(conn);
+		free_peer_slot(peer);
 		/* Restart scanning */
-		restart_referee_scan();
+		maybe_scan_for_more();
 		return;
 	}
 
 	printk("Connected to %s\n", addr);
+	struct button_peer *peer = peer_for_conn(conn);
+	if (!peer) {
+		printk("Connected callback for unknown peer; disconnecting\n");
+		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		return;
+	}
+	peer->connecting = false;
 
 	/* Start service discovery */
-	subscribe_params.value_handle = 0U;
-	subscribe_params.ccc_handle = 0U;
-	press_value_handle = 0U;
-	svc_start_handle = 0U;
-	svc_end_handle = 0U;
+	peer->subscribe_params.value_handle = 0U;
+	peer->subscribe_params.ccc_handle = 0U;
+	peer->press_value_handle = 0U;
+	peer->svc_start_handle = 0U;
+	peer->svc_end_handle = 0U;
 
-	discover_svc_params.uuid = BT_UUID_GAME_BUTTON_SERVICE;
-	discover_svc_params.func = discover_func;
-	discover_svc_params.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE;
-	discover_svc_params.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE;
-	discover_svc_params.type = BT_GATT_DISCOVER_PRIMARY;
+	peer->discover_svc_params.uuid = BT_UUID_GAME_BUTTON_SERVICE;
+	peer->discover_svc_params.func = discover_func;
+	peer->discover_svc_params.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE;
+	peer->discover_svc_params.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE;
+	peer->discover_svc_params.type = BT_GATT_DISCOVER_PRIMARY;
 
-	err = bt_gatt_discover(conn, &discover_svc_params);
+	err = bt_gatt_discover(conn, &peer->discover_svc_params);
 	if (err) {
 		printk("Discover failed (err %d)\n", err);
 		bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -498,6 +661,7 @@ static void referee_connected(struct bt_conn *conn, uint8_t err)
 	}
 
 	printk("Starting service discovery...\n");
+	maybe_scan_for_more();
 }
 
 static void referee_disconnected(struct bt_conn *conn, uint8_t reason)
@@ -506,14 +670,12 @@ static void referee_disconnected(struct bt_conn *conn, uint8_t reason)
 
 	bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 	printk("Disconnected from %s (reason 0x%02x)\n", addr, reason);
-	if (referee_conn) {
-		bt_conn_unref(referee_conn);
-		referee_conn = NULL;
-	}
+	struct button_peer *peer = peer_for_conn(conn);
+	free_peer_slot(peer);
 
 	/* Restart scanning for buttons */
 	printk("Restarting scan...\n");
-	restart_referee_scan();
+	maybe_scan_for_more();
 }
 
 BT_CONN_CB_DEFINE(referee_callbacks) = {
@@ -528,17 +690,11 @@ static int setup_referee_central(void)
 	printk("Setting up Referee central...\n");
 	printk("About to start BLE scanning...\n");
 	
-	/* Configure scan parameters */
-	struct bt_le_scan_param scan_param = {
-		.type = BT_LE_SCAN_TYPE_ACTIVE,
-		.options = BT_LE_SCAN_OPT_NONE,
-		.interval = BT_GAP_SCAN_FAST_INTERVAL,
-		.window = BT_GAP_SCAN_FAST_WINDOW,
-	};
-	
+	printk("Max buttons to connect: %d\n", CONFIG_GAME_BUTTON_MAX_BUTTONS);
+
 	/* Start scanning */
-	err = bt_le_scan_start(&scan_param, device_found);
-	if (err) {
+	start_referee_scan();
+	if (!scanning) {
 		printk("ERROR: Scanning failed to start (err %d)\n", err);
 		return err;
 	}
@@ -574,7 +730,12 @@ int main(void)
 #if defined(CONFIG_GAME_BUTTON_ROLE_REFEREE)
 	printk("Role: REFEREE (Central)\n");
 #elif defined(CONFIG_GAME_BUTTON_ROLE_BUTTON)
-	printk("Role: BUTTON (Peripheral) - ID %d\n", CONFIG_GAME_BUTTON_ID);
+	if (strlen(CONFIG_GAME_BUTTON_LABEL) > 0) {
+		printk("Role: BUTTON (Peripheral) - ID %d (%s)\n",
+		       CONFIG_GAME_BUTTON_ID, CONFIG_GAME_BUTTON_LABEL);
+	} else {
+		printk("Role: BUTTON (Peripheral) - ID %d\n", CONFIG_GAME_BUTTON_ID);
+	}
 #else
 	#error "No role defined! Use conf/referee.conf or conf/button.conf"
 #endif
@@ -589,6 +750,7 @@ int main(void)
 	}
 
 	printk("Bluetooth initialized successfully\n");
+	printk("Bluetooth device name: %s\n", bt_get_name());
 
 #if defined(CONFIG_GAME_BUTTON_ROLE_BUTTON)
 	printk("Setting up Button peripheral...\n");

@@ -20,4 +20,36 @@ config GAME_BUTTON_ID
 	help
 	  Unique identifier for this button (1-255).
 
+config GAME_BUTTON_LABEL
+	string "Button label"
+	default ""
+	depends on GAME_BUTTON_ROLE_BUTTON
+	help
+	  Human-friendly label for this button (e.g. RED/BLUE).
+
+config GAME_BUTTON_MAX_BUTTONS
+	int "Max buttons to connect"
+	default 2
+	range 1 8
+	depends on GAME_BUTTON_ROLE_REFEREE
+	help
+	  Maximum number of Game Button peripherals the Referee should connect to
+	  concurrently.
+
+config GAME_BUTTON_ID1_LABEL
+	string "Label for Button ID 1"
+	default "RED"
+	depends on GAME_BUTTON_ROLE_REFEREE
+	help
+	  Human-friendly label printed by the Referee when it receives notifications
+	  from a button with ID=1.
+
+config GAME_BUTTON_ID2_LABEL
+	string "Label for Button ID 2"
+	default "BLUE"
+	depends on GAME_BUTTON_ROLE_REFEREE
+	help
+	  Human-friendly label printed by the Referee when it receives notifications
+	  from a button with ID=2.
+
 source "Kconfig.zephyr"
