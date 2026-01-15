@@ -46,8 +46,9 @@ When in timer role, a button will behave as an individule.  The user will press 
 
 One of the buttons adopts the role of a central and acts as a referee.  Other buttons advertises a custom 128-bit GATT service (Game Button service UUID).
 
-- Exposes a single GATT characteristic:
+- Exposes GATT characteristics:
   - **PRESS**: Notify
+  - **TIME_SYNC**: Write Without Response + Notify (used by referee to estimate per-button clock offset)
 - When the contestant presses the board button a press notification to the connected referee.
 
 The central/referee will proclaim the winner by lighting its LED pixel strip the colour of the winners coloured arcade button - or similar.
@@ -142,17 +143,18 @@ The game button is battery powered so power conservation is important.  A WS2812
 Service UUID  80370000-c9a4-4eba-8199-4156c55b18f2
 Characteristic 1 80370001-c9a4-4eba-8199-4156c55b18f2
 Characteristic 2 80370002-c9a4-4eba-8199-4156c55b18f2
-Characteristic 3 80370003-c9a4-4eba-8199-4156c55b18f2
-Characteristic 4 80370004-c9a4-4eba-8199-4156c55b18f2
-Characteristic 5 80370005-c9a4-4eba-8199-4156c55b18f2
-Characteristic 6 80370006-c9a4-4eba-8199-4156c55b18f2
+Characteristic 3 80370003-c9a4-4eba-8199-4156c55b18f2 (reserved / planned)
+Characteristic 4 80370004-c9a4-4eba-8199-4156c55b18f2 (reserved / planned)
+Characteristic 5 80370005-c9a4-4eba-8199-4156c55b18f2 (reserved / planned)
+Characteristic 6 80370006-c9a4-4eba-8199-4156c55b18f2 (reserved / planned)
 
 ### Characteristics
 
 Press - Notify
-Contestants   Number of contestants. Used by referee
-Timer         countdown value in seconds
-Battery       Battery voltage level
+Time Sync - Write Without Response + Notify (used by referee to estimate per-button clock offset for fairness)
+Contestants   Number of contestants. Used by referee (planned)
+Timer         countdown value in seconds (planned)
+Battery       Battery voltage level (planned)
 
 ## Development Cycle
 
@@ -173,7 +175,7 @@ Proof of concempt and core functionality developement.
   **Build/flash (current workspace)**
 
   - Referee (central) on RAYTAC MDBT50Q breakout:
-    - `west build -b raytac_mdbt50q_db_40n -d build_referee -p auto -- -DEXTRA_CONF_FILE=conf/referee.conf`
+    - `west build -b raytac_mdbt50q_db_40/nrf52840 -d build_referee -p auto -- -DEXTRA_CONF_FILE=conf/referee.conf`
     - `west flash -d build_referee`
   - Button (peripheral) on nRF52840 DK:
     - `west build -b nrf52840dk/nrf52840 -d build_button -p auto -- -DEXTRA_CONF_FILE=conf/button.conf`
@@ -196,7 +198,30 @@ Proof of concempt and core functionality developement.
 
 #### Stage 2. Central referee with multiple buttons - two for testing
 
-  Confirm the ability to set the number of buttons, sucessfully identify buttons and sucessfully identify the first button pressed (fastest finger).
+  Confirm the ability to connect to multiple buttons, identify buttons and fairly identify the first button pressed (fastest finger).
+
+  **Status (achieved 2026-01-15)**
+  - Referee connects to two button peripherals concurrently.
+  - Referee subscribes to PRESS and TIME_SYNC.
+  - Referee uses TIME_SYNC to estimate per-button clock offset and compares presses using estimated referee-time (`est_ref_ms`).
+  - Close presses can be treated as a tie (configurable threshold).
+  - After a WINNER/TIE is declared, a lockout prevents late presses from starting a new contest.
+
+  **Contest rules (referee)**
+  - Decision window: `CONFIG_GAME_BUTTON_DECISION_WINDOW_MS`
+  - Tie threshold: `CONFIG_GAME_BUTTON_TIE_THRESHOLD_MS`
+  - Post-result lockout: `CONFIG_GAME_BUTTON_LOCKOUT_MS`
+
+  **Build/flash (current workspace build dirs)**
+  - Referee (central) on RAYTAC MDBT50Q breakout:
+    - `west build -b raytac_mdbt50q_db_40/nrf52840 -d build_referee -p auto -- -DEXTRA_CONF_FILE=conf/referee.conf`
+    - `west flash -d build_referee`
+  - Button RED (peripheral) on nRF52840 DK:
+    - `west build -b nrf52840dk/nrf52840 -d build_button_red_nrf52840dk -p auto -- -DEXTRA_CONF_FILE="conf/button.conf;conf/button_red.conf"`
+    - `west flash -d build_button_red_nrf52840dk`
+  - Button BLUE (peripheral) on Holyiot 18010:
+    - `west build -b holyiot_18010/nrf52840 -d build_button_blue_holyiot -p auto -- -DEXTRA_CONF_FILE="conf/button.conf;conf/button_blue.conf"`
+    - `west flash -d build_button_blue_holyiot`
 
 #### Stage 3. Set and use a timer
 

@@ -1,6 +1,10 @@
-# editors
+# Build outputs
+/build*/
+/build/
+
+# Local logs / captures
+*Console Log*.txt
+
+# Editors
 *.swp
 *~
-
-# build
-/build*/

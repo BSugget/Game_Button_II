@@ -17,6 +17,7 @@
 #include <zephyr/logging/log.h>
 
 #include <string.h>
+#include <zephyr/sys/byteorder.h>
 
 LOG_MODULE_REGISTER(game_button, LOG_LEVEL_INF);
 
@@ -28,16 +29,33 @@ LOG_MODULE_REGISTER(game_button, LOG_LEVEL_INF);
 #define BT_UUID_PRESS_CHAR_VAL \
 	BT_UUID_128_ENCODE(0x80370001, 0xc9a4, 0x4eba, 0x8199, 0x4156c55b18f2)
 
+/* TIME SYNC Characteristic UUID: 80370002-c9a4-4eba-8199-4156c55b18f2 */
+#define BT_UUID_TIME_SYNC_CHAR_VAL \
+	BT_UUID_128_ENCODE(0x80370002, 0xc9a4, 0x4eba, 0x8199, 0x4156c55b18f2)
+
 #define BT_UUID_GAME_BUTTON_SERVICE \
 	BT_UUID_DECLARE_128(BT_UUID_GAME_BUTTON_SERVICE_VAL)
 #define BT_UUID_PRESS_CHAR \
 	BT_UUID_DECLARE_128(BT_UUID_PRESS_CHAR_VAL)
+#define BT_UUID_TIME_SYNC_CHAR \
+	BT_UUID_DECLARE_128(BT_UUID_TIME_SYNC_CHAR_VAL)
 
 /* Press notification payload structure */
 struct press_notification {
 	uint8_t button_id;
 	uint16_t seq;
 	uint32_t uptime_ms;
+} __packed;
+
+struct time_sync_req {
+	uint16_t seq;
+	uint32_t t1_ref_ms;
+} __packed;
+
+struct time_sync_rsp {
+	uint16_t seq;
+	uint32_t t1_ref_ms;
+	uint32_t t2_btn_ms;
 } __packed;
 
 #if defined(CONFIG_GAME_BUTTON_ROLE_BUTTON)
@@ -52,6 +70,7 @@ static struct gpio_callback button_cb_data;
 static uint16_t press_seq = 0;
 
 static bool notify_enabled = false;
+static bool sync_notify_enabled = false;
 static struct bt_conn *current_conn = NULL;
 
 static void press_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value)
@@ -59,6 +78,17 @@ static void press_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t valu
 	notify_enabled = (value == BT_GATT_CCC_NOTIFY);
 	printk("PRESS notifications %s\n", notify_enabled ? "enabled" : "disabled");
 }
+
+static void sync_ccc_cfg_changed(const struct bt_gatt_attr *attr, uint16_t value)
+{
+	sync_notify_enabled = (value == BT_GATT_CCC_NOTIFY);
+	printk("TIME_SYNC notifications %s\n", sync_notify_enabled ? "enabled" : "disabled");
+}
+
+static ssize_t time_sync_write(struct bt_conn *conn,
+			      const struct bt_gatt_attr *attr,
+			      const void *buf, uint16_t len,
+			      uint16_t offset, uint8_t flags);
 
 /* GATT Service Declaration */
 BT_GATT_SERVICE_DEFINE(game_button_svc,
@@ -69,7 +99,48 @@ BT_GATT_SERVICE_DEFINE(game_button_svc,
 			       NULL, NULL, NULL),
 	BT_GATT_CCC(press_ccc_cfg_changed,
 		    BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+	BT_GATT_CHARACTERISTIC(BT_UUID_TIME_SYNC_CHAR,
+			       BT_GATT_CHRC_WRITE_WITHOUT_RESP | BT_GATT_CHRC_NOTIFY,
+			       BT_GATT_PERM_WRITE,
+			       NULL, time_sync_write, NULL),
+	BT_GATT_CCC(sync_ccc_cfg_changed,
+		    BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 );
+
+static ssize_t time_sync_write(struct bt_conn *conn,
+			      const struct bt_gatt_attr *attr,
+			      const void *buf, uint16_t len,
+			      uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(attr);
+	ARG_UNUSED(offset);
+	ARG_UNUSED(flags);
+
+	if (len != sizeof(struct time_sync_req)) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+
+	if (!sync_notify_enabled) {
+		/* Referee hasn't enabled notifications yet; ignore. */
+		return len;
+	}
+
+	const struct time_sync_req *req = buf;
+	uint16_t seq = sys_le16_to_cpu(req->seq);
+	uint32_t t1_ref_ms = sys_le32_to_cpu(req->t1_ref_ms);
+	struct time_sync_rsp rsp = {
+		.seq = sys_cpu_to_le16(seq),
+		.t1_ref_ms = sys_cpu_to_le32(t1_ref_ms),
+		.t2_btn_ms = sys_cpu_to_le32(k_uptime_get_32()),
+	};
+
+	int err = bt_gatt_notify(conn, attr, &rsp, sizeof(rsp));
+	if (err) {
+		printk("TIME_SYNC notify failed (err %d)\n", err);
+	}
+
+	return len;
+}
 
 static const struct bt_data ad[] = {
 	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
@@ -157,8 +228,8 @@ static void send_press_notification(void)
 		.uptime_ms = k_uptime_get_32(),
 	};
 
-	int err = bt_gatt_notify(current_conn, &game_button_svc.attrs[2], 
-				 &payload, sizeof(payload));
+	int err = bt_gatt_notify_uuid(current_conn, BT_UUID_PRESS_CHAR,
+				     game_button_svc.attrs, &payload, sizeof(payload));
 	if (err) {
 		printk("Notify failed (err %d)\n", err);
 	} else {
@@ -176,7 +247,7 @@ static void button_pressed(const struct device *dev, struct gpio_callback *cb,
 
 static int setup_button_peripheral(void)
 {
-	int err;
+	int err = 0;
 
 	printk("Checking button GPIO...\n");
 	
@@ -227,21 +298,150 @@ static atomic_t scan_reports;
 #define CONFIG_GAME_BUTTON_MAX_BUTTONS 2
 #endif
 
+enum desc_target_kind {
+	DESC_TARGET_NONE = 0,
+	DESC_TARGET_PRESS,
+	DESC_TARGET_SYNC,
+};
+
 struct button_peer {
 	bool in_use;
 	bool connecting;
 	struct bt_conn *conn;
 	bt_addr_le_t addr;
 
-	struct bt_gatt_subscribe_params subscribe_params;
+	struct bt_gatt_subscribe_params press_subscribe_params;
+	struct bt_gatt_subscribe_params sync_subscribe_params;
 	struct bt_gatt_discover_params discover_svc_params;
 	struct bt_gatt_discover_params discover_chrc_params;
 	struct bt_gatt_discover_params discover_desc_params;
 
 	uint16_t svc_start_handle;
 	uint16_t svc_end_handle;
+	uint16_t press_chrc_handle;
 	uint16_t press_value_handle;
+	uint16_t sync_chrc_handle;
+	uint16_t sync_value_handle;
+
+	uint16_t sync_seq;
+	uint32_t last_sync_tx_ms;
+	uint32_t sync_rsp_count;
+	bool sync_ready;
+	uint32_t best_rtt_ms;
+	int64_t offset_ms;
+
+	enum desc_target_kind desc_target_kind;
 };
+
+static void send_time_sync(struct button_peer *peer);
+
+struct contest_state {
+	bool active;
+	bool tie;
+	uint32_t start_rx_ms;
+	int64_t best_est_ref_ms;
+	uint32_t best_rx_ms;
+	uint8_t best_button_id;
+	uint8_t tie_button_id;
+};
+
+static struct contest_state contest;
+static uint32_t contest_lockout_until_ms;
+static void contest_finalize_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(contest_finalize_work, contest_finalize_work_handler);
+
+static void contest_finalize_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	if (!contest.active) {
+		return;
+	}
+
+	if (CONFIG_GAME_BUTTON_LOCKOUT_MS > 0) {
+		contest_lockout_until_ms = k_uptime_get_32() + (uint32_t)CONFIG_GAME_BUTTON_LOCKOUT_MS;
+	}
+
+	if (contest.tie && contest.tie_button_id != 0U &&
+	    contest.tie_button_id != contest.best_button_id) {
+		const char *label_a = "UNKNOWN";
+		const char *label_b = "UNKNOWN";
+		if (contest.best_button_id == 1) {
+			label_a = CONFIG_GAME_BUTTON_ID1_LABEL;
+		} else if (contest.best_button_id == 2) {
+			label_a = CONFIG_GAME_BUTTON_ID2_LABEL;
+		}
+		if (contest.tie_button_id == 1) {
+			label_b = CONFIG_GAME_BUTTON_ID1_LABEL;
+		} else if (contest.tie_button_id == 2) {
+			label_b = CONFIG_GAME_BUTTON_ID2_LABEL;
+		}
+
+		printk("TIE: id=%d (%s) and id=%d (%s) ~est_ref_ms=%lld\n",
+		       contest.best_button_id, label_a,
+		       contest.tie_button_id, label_b,
+		       (long long)contest.best_est_ref_ms);
+	} else {
+		const char *label = "UNKNOWN";
+		if (contest.best_button_id == 1) {
+			label = CONFIG_GAME_BUTTON_ID1_LABEL;
+		} else if (contest.best_button_id == 2) {
+			label = CONFIG_GAME_BUTTON_ID2_LABEL;
+		}
+
+		printk("WINNER: id=%d (%s) est_ref_ms=%lld rx_ms=%u\n",
+		       contest.best_button_id, label,
+		       (long long)contest.best_est_ref_ms, contest.best_rx_ms);
+	}
+
+	memset(&contest, 0, sizeof(contest));
+}
+
+static void consider_press_for_contest(uint8_t button_id, int64_t est_ref_ms, uint32_t rx_ms)
+{
+	if (CONFIG_GAME_BUTTON_LOCKOUT_MS > 0 && contest_lockout_until_ms != 0U) {
+		/* Ignore presses during lockout to prevent late presses starting new contests. */
+		if ((int32_t)(rx_ms - contest_lockout_until_ms) < 0) {
+			return;
+		}
+	}
+
+	if (!contest.active) {
+		contest.active = true;
+		contest.tie = false;
+		contest.start_rx_ms = rx_ms;
+		contest.best_button_id = button_id;
+		contest.best_est_ref_ms = est_ref_ms;
+		contest.best_rx_ms = rx_ms;
+		contest.tie_button_id = 0U;
+		k_work_schedule(&contest_finalize_work, K_MSEC(CONFIG_GAME_BUTTON_DECISION_WINDOW_MS));
+		return;
+	}
+
+	if ((rx_ms - contest.start_rx_ms) > CONFIG_GAME_BUTTON_DECISION_WINDOW_MS) {
+		return;
+	}
+
+	int64_t delta = est_ref_ms - contest.best_est_ref_ms;
+	int64_t abs_delta = (delta < 0) ? -delta : delta;
+
+	/* If close enough, treat as tie rather than flipping winner on noise/jitter. */
+	if (CONFIG_GAME_BUTTON_TIE_THRESHOLD_MS > 0 &&
+	    abs_delta <= (int64_t)CONFIG_GAME_BUTTON_TIE_THRESHOLD_MS &&
+	    button_id != contest.best_button_id) {
+		contest.tie = true;
+		contest.tie_button_id = button_id;
+		return;
+	}
+
+	/* Otherwise, prefer the earliest estimated referee-time. */
+	if (est_ref_ms < contest.best_est_ref_ms) {
+		contest.best_button_id = button_id;
+		contest.best_est_ref_ms = est_ref_ms;
+		contest.best_rx_ms = rx_ms;
+		contest.tie = false;
+		contest.tie_button_id = 0U;
+	}
+}
 
 static struct button_peer peers[CONFIG_GAME_BUTTON_MAX_BUTTONS];
 static bool scanning;
@@ -255,7 +455,11 @@ static uint8_t notify_cb(struct bt_conn *conn,
 {
 	struct button_peer *peer = NULL;
 	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
-		if (peers[i].in_use && &peers[i].subscribe_params == params) {
+		if (!peers[i].in_use) {
+			continue;
+		}
+		if (&peers[i].press_subscribe_params == params ||
+		    &peers[i].sync_subscribe_params == params) {
 			peer = &peers[i];
 			break;
 		}
@@ -272,30 +476,121 @@ static uint8_t notify_cb(struct bt_conn *conn,
 			       params->value_handle, params->ccc_handle);
 		}
 		params->value_handle = 0U;
-		if (peer) {
-			peer->press_value_handle = 0U;
-		}
 		return BT_GATT_ITER_STOP;
 	}
 
-	if (length != sizeof(struct press_notification)) {
-		printk("Invalid notification length: %d\n", length);
+	char addr_str[BT_ADDR_LE_STR_LEN] = {0};
+	bt_addr_le_to_str(bt_conn_get_dst(conn), addr_str, sizeof(addr_str));
+
+	if (params == &peer->press_subscribe_params) {
+		if (length != sizeof(struct press_notification)) {
+			printk("Invalid PRESS notification length: %d\n", length);
+			return BT_GATT_ITER_CONTINUE;
+		}
+
+		const struct press_notification *press = data;
+		const char *label = "UNKNOWN";
+		if (press->button_id == 1) {
+			label = CONFIG_GAME_BUTTON_ID1_LABEL;
+		} else if (press->button_id == 2) {
+			label = CONFIG_GAME_BUTTON_ID2_LABEL;
+		}
+
+		uint32_t t_rx = k_uptime_get_32();
+		int64_t t_est = -1;
+		if (peer->sync_ready) {
+			t_est = (int64_t)press->uptime_ms + peer->offset_ms;
+		}
+
+		/* Use time-sync estimate when available, else fall back to RX time. */
+		int64_t contest_key = (t_est >= 0) ? t_est : (int64_t)t_rx;
+		consider_press_for_contest(press->button_id, contest_key, t_rx);
+
+		if (t_est >= 0) {
+			printk(">>> PRESS from %s: id=%d (%s) seq=%d btn_ms=%u est_ref_ms=%lld rx_ms=%u\n",
+			       addr_str, press->button_id, label, press->seq,
+			       press->uptime_ms, (long long)t_est, t_rx);
+		} else {
+			printk(">>> PRESS from %s: id=%d (%s) seq=%d btn_ms=%u rx_ms=%u (unsynced)\n",
+			       addr_str, press->button_id, label, press->seq,
+			       press->uptime_ms, t_rx);
+		}
+
 		return BT_GATT_ITER_CONTINUE;
 	}
 
-	const struct press_notification *press = data;
-	char addr_str[BT_ADDR_LE_STR_LEN] = {0};
-	bt_addr_le_to_str(bt_conn_get_dst(conn), addr_str, sizeof(addr_str));
-	const char *label = "UNKNOWN";
-	if (press->button_id == 1) {
-		label = CONFIG_GAME_BUTTON_ID1_LABEL;
-	} else if (press->button_id == 2) {
-		label = CONFIG_GAME_BUTTON_ID2_LABEL;
+	/* TIME_SYNC response */
+	if (length != sizeof(struct time_sync_rsp)) {
+		printk("Invalid TIME_SYNC notification length: %d\n", length);
+		return BT_GATT_ITER_CONTINUE;
 	}
-	printk(">>> PRESS from %s: id=%d (%s) seq=%d uptime_ms=%u\n",
-	       addr_str, press->button_id, label, press->seq, press->uptime_ms);
+
+	const struct time_sync_rsp *rsp = data;
+	uint32_t t1 = sys_le32_to_cpu(rsp->t1_ref_ms);
+	uint32_t t2 = sys_le32_to_cpu(rsp->t2_btn_ms);
+	uint32_t t3 = k_uptime_get_32();
+	uint32_t rtt = t3 - t1;
+	int64_t offset = (int64_t)t1 + (int64_t)(rtt / 2U) - (int64_t)t2;
+	peer->sync_rsp_count++;
+
+	if (!peer->sync_ready || rtt < peer->best_rtt_ms) {
+		peer->best_rtt_ms = rtt;
+		peer->offset_ms = offset;
+		peer->sync_ready = true;
+		printk("TIME_SYNC %s: rtt=%u ms offset=%lld ms (best)\n",
+		       addr_str, rtt, (long long)offset);
+	} else if ((peer->sync_rsp_count % 20U) == 0U) {
+		/* Still syncing; just no new best RTT sample. */
+		printk("TIME_SYNC %s: rtt=%u ms offset=%lld ms (best_rtt=%u)\n",
+		       addr_str, rtt, (long long)offset, peer->best_rtt_ms);
+	}
 
 	return BT_GATT_ITER_CONTINUE;
+}
+
+static void time_sync_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(time_sync_work, time_sync_work_handler);
+
+static void time_sync_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	uint32_t now = k_uptime_get_32();
+
+	for (size_t i = 0; i < ARRAY_SIZE(peers); i++) {
+		struct button_peer *peer = &peers[i];
+		if (!peer->in_use || peer->connecting || !peer->conn) {
+			continue;
+		}
+		if (peer->sync_value_handle == 0U || peer->sync_subscribe_params.ccc_handle == 0U) {
+			continue;
+		}
+		if ((now - peer->last_sync_tx_ms) >= CONFIG_GAME_BUTTON_TIME_SYNC_PERIOD_MS) {
+			send_time_sync(peer);
+			peer->last_sync_tx_ms = now;
+		}
+	}
+
+	k_work_schedule(&time_sync_work, K_MSEC(200));
+}
+
+static void send_time_sync(struct button_peer *peer)
+{
+	if (!peer || !peer->conn || peer->sync_value_handle == 0U) {
+		return;
+	}
+
+	struct time_sync_req req = {
+		.seq = sys_cpu_to_le16(++peer->sync_seq),
+		.t1_ref_ms = sys_cpu_to_le32(k_uptime_get_32()),
+	};
+
+	int err = bt_gatt_write_without_response(peer->conn, peer->sync_value_handle,
+					       &req, sizeof(req), false);
+	if (err) {
+		char addr_str[BT_ADDR_LE_STR_LEN] = {0};
+		bt_addr_le_to_str(bt_conn_get_dst(peer->conn), addr_str, sizeof(addr_str));
+		printk("TIME_SYNC write failed to %s (err %d)\n", addr_str, err);
+	}
 }
 
 static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
@@ -365,8 +660,11 @@ static struct button_peer *alloc_peer_slot(const bt_addr_le_t *addr)
 			peers[i].in_use = true;
 			peers[i].connecting = true;
 			peers[i].addr = *addr;
-			peers[i].subscribe_params.notify = notify_cb;
-			peers[i].subscribe_params.value = BT_GATT_CCC_NOTIFY;
+			peers[i].press_subscribe_params.notify = notify_cb;
+			peers[i].press_subscribe_params.value = BT_GATT_CCC_NOTIFY;
+			peers[i].sync_subscribe_params.notify = notify_cb;
+			peers[i].sync_subscribe_params.value = BT_GATT_CCC_NOTIFY;
+			peers[i].best_rtt_ms = UINT32_MAX;
 			return &peers[i];
 		}
 	}
@@ -385,7 +683,7 @@ static void free_peer_slot(struct button_peer *peer)
 	memset(peer, 0, sizeof(*peer));
 }
 
-static void start_referee_scan(void)
+static int start_referee_scan(void)
 {
 	struct bt_le_scan_param scan_param = {
 		.type = BT_LE_SCAN_TYPE_ACTIVE,
@@ -395,11 +693,17 @@ static void start_referee_scan(void)
 	};
 
 	int err = bt_le_scan_start(&scan_param, device_found);
+	if (err == -EALREADY) {
+		scanning = true;
+		return 0;
+	}
 	if (err) {
 		printk("Scan start failed (err %d)\n", err);
-		return;
+		scanning = false;
+		return err;
 	}
 	scanning = true;
+	return 0;
 }
 
 static void maybe_scan_for_more(void)
@@ -414,14 +718,13 @@ static void maybe_scan_for_more(void)
 		return;
 	}
 
-	start_referee_scan();
+	(void)start_referee_scan();
 }
 
 static uint8_t discover_func(struct bt_conn *conn,
 			     const struct bt_gatt_attr *attr,
 			     struct bt_gatt_discover_params *params)
 {
-	int err;
 	struct button_peer *peer = peer_for_discover_params(params);
 	if (!peer) {
 		printk("Discovery callback for unknown peer\n");
@@ -430,13 +733,43 @@ static uint8_t discover_func(struct bt_conn *conn,
 
 	if (!attr) {
 		printk("Discovery complete (type=%u)\n", params->type);
-		if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC && peer->press_value_handle == 0U) {
-			printk("PRESS characteristic not found; disconnecting\n");
-			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC) {
+			if (peer->press_value_handle == 0U) {
+				printk("PRESS characteristic not found; disconnecting\n");
+				bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+			}
+			if (peer->sync_value_handle == 0U) {
+				printk("TIME_SYNC characteristic not found; continuing without time sync\n");
+			}
 		}
-		if (params->type == BT_GATT_DISCOVER_DESCRIPTOR && peer->subscribe_params.ccc_handle == 0U) {
-			printk("CCC descriptor not found; disconnecting\n");
-			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC &&
+		    peer->press_value_handle != 0U) {
+			/* Start CCC discovery for PRESS first, then TIME_SYNC. */
+			peer->desc_target_kind = DESC_TARGET_PRESS;
+			peer->discover_desc_params.uuid = NULL;
+			peer->discover_desc_params.func = discover_func;
+			peer->discover_desc_params.start_handle = peer->press_value_handle + 1;
+			peer->discover_desc_params.end_handle =
+				(peer->sync_chrc_handle != 0U) ? (peer->sync_chrc_handle - 1)
+							     : peer->svc_end_handle;
+			peer->discover_desc_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
+			int derr = bt_gatt_discover(conn, &peer->discover_desc_params);
+			if (derr) {
+				printk("Descriptor discovery (PRESS) start failed (err %d)\n", derr);
+				bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+			}
+		}
+		if (params->type == BT_GATT_DISCOVER_DESCRIPTOR) {
+			if (peer->desc_target_kind == DESC_TARGET_PRESS &&
+			    peer->press_subscribe_params.ccc_handle == 0U) {
+				printk("PRESS CCC descriptor not found; disconnecting\n");
+				bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+			}
+			if (peer->desc_target_kind == DESC_TARGET_SYNC &&
+			    peer->sync_subscribe_params.ccc_handle == 0U) {
+				printk("TIME_SYNC CCC descriptor not found; disconnecting\n");
+				bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+			}
 		}
 		(void)memset(params, 0, sizeof(*params));
 		return BT_GATT_ITER_STOP;
@@ -455,9 +788,15 @@ static uint8_t discover_func(struct bt_conn *conn,
 
 		peer->svc_start_handle = attr->handle;
 		peer->svc_end_handle = svc->end_handle;
+		peer->press_chrc_handle = 0U;
 		peer->press_value_handle = 0U;
-		peer->subscribe_params.ccc_handle = 0U;
-		peer->subscribe_params.value_handle = 0U;
+		peer->sync_chrc_handle = 0U;
+		peer->sync_value_handle = 0U;
+		peer->press_subscribe_params.ccc_handle = 0U;
+		peer->press_subscribe_params.value_handle = 0U;
+		peer->sync_subscribe_params.ccc_handle = 0U;
+		peer->sync_subscribe_params.value_handle = 0U;
+		peer->desc_target_kind = DESC_TARGET_NONE;
 
 		peer->discover_chrc_params.uuid = NULL; /* discover all characteristics; filter by UUID */
 		peer->discover_chrc_params.func = discover_func;
@@ -465,9 +804,9 @@ static uint8_t discover_func(struct bt_conn *conn,
 		peer->discover_chrc_params.end_handle = peer->svc_end_handle;
 		peer->discover_chrc_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
 
-		err = bt_gatt_discover(conn, &peer->discover_chrc_params);
-		if (err) {
-			printk("Characteristic discovery start failed (err %d)\n", err);
+		int discover_err = bt_gatt_discover(conn, &peer->discover_chrc_params);
+		if (discover_err) {
+			printk("Characteristic discovery start failed (err %d)\n", discover_err);
 			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 		}
 		return BT_GATT_ITER_STOP;
@@ -480,27 +819,21 @@ static uint8_t discover_func(struct bt_conn *conn,
 			return BT_GATT_ITER_CONTINUE;
 		}
 
-		if (bt_uuid_cmp(chrc->uuid, BT_UUID_PRESS_CHAR) != 0) {
+		if (bt_uuid_cmp(chrc->uuid, BT_UUID_PRESS_CHAR) == 0) {
+			peer->press_chrc_handle = attr->handle;
+			peer->press_value_handle = chrc->value_handle;
+			printk("Found PRESS characteristic: value_handle=%u\n", peer->press_value_handle);
 			return BT_GATT_ITER_CONTINUE;
 		}
 
-		peer->press_value_handle = chrc->value_handle;
-		printk("Found PRESS characteristic: value_handle=%u\n", peer->press_value_handle);
-
-		/* Now find CCC descriptor explicitly. */
-		peer->discover_desc_params.uuid = BT_UUID_GATT_CCC;
-		peer->discover_desc_params.func = discover_func;
-		peer->discover_desc_params.start_handle = peer->press_value_handle + 1;
-		peer->discover_desc_params.end_handle = peer->svc_end_handle;
-		peer->discover_desc_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
-
-		err = bt_gatt_discover(conn, &peer->discover_desc_params);
-		if (err) {
-			printk("Descriptor discovery start failed (err %d)\n", err);
-			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		if (bt_uuid_cmp(chrc->uuid, BT_UUID_TIME_SYNC_CHAR) == 0) {
+			peer->sync_chrc_handle = attr->handle;
+			peer->sync_value_handle = chrc->value_handle;
+			printk("Found TIME_SYNC characteristic: value_handle=%u\n", peer->sync_value_handle);
+			return BT_GATT_ITER_CONTINUE;
 		}
 
-		return BT_GATT_ITER_STOP;
+		return BT_GATT_ITER_CONTINUE;
 	}
 
 	if (params->type == BT_GATT_DISCOVER_DESCRIPTOR) {
@@ -508,22 +841,67 @@ static uint8_t discover_func(struct bt_conn *conn,
 			return BT_GATT_ITER_CONTINUE;
 		}
 
-		peer->subscribe_params.notify = notify_cb;
-		peer->subscribe_params.value = BT_GATT_CCC_NOTIFY;
-		peer->subscribe_params.value_handle = peer->press_value_handle;
-		peer->subscribe_params.ccc_handle = attr->handle;
+		if (peer->desc_target_kind == DESC_TARGET_PRESS) {
+			peer->press_subscribe_params.notify = notify_cb;
+			peer->press_subscribe_params.value = BT_GATT_CCC_NOTIFY;
+			peer->press_subscribe_params.value_handle = peer->press_value_handle;
+			peer->press_subscribe_params.ccc_handle = attr->handle;
 
-		printk("Subscribing: value_handle=%u ccc_handle=%u\n",
-		       peer->subscribe_params.value_handle, peer->subscribe_params.ccc_handle);
+			printk("Subscribing PRESS: value_handle=%u ccc_handle=%u\n",
+			       peer->press_subscribe_params.value_handle,
+			       peer->press_subscribe_params.ccc_handle);
 
-		err = bt_gatt_subscribe(conn, &peer->subscribe_params);
-		if (err && err != -EALREADY) {
-			printk("Subscribe failed (err %d)\n", err);
-			bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-		} else {
+			int sub_err = bt_gatt_subscribe(conn, &peer->press_subscribe_params);
+			if (sub_err && sub_err != -EALREADY) {
+				printk("Subscribe PRESS failed (err %d)\n", sub_err);
+				bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+				return BT_GATT_ITER_STOP;
+			}
 			printk("Subscribed to PRESS notifications\n");
+
+			/* Next: TIME_SYNC CCC */
+			if (peer->sync_value_handle != 0U) {
+				peer->desc_target_kind = DESC_TARGET_SYNC;
+				peer->discover_desc_params.uuid = NULL;
+				peer->discover_desc_params.func = discover_func;
+				peer->discover_desc_params.start_handle = peer->sync_value_handle + 1;
+				peer->discover_desc_params.end_handle = peer->svc_end_handle;
+				peer->discover_desc_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
+				int discover_err = bt_gatt_discover(conn, &peer->discover_desc_params);
+				if (discover_err) {
+					printk("Descriptor discovery (TIME_SYNC) start failed (err %d)\n", discover_err);
+					bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+				}
+			} else {
+				peer->desc_target_kind = DESC_TARGET_NONE;
+			}
+			return BT_GATT_ITER_STOP;
 		}
 
+		if (peer->desc_target_kind == DESC_TARGET_SYNC) {
+			peer->sync_subscribe_params.notify = notify_cb;
+			peer->sync_subscribe_params.value = BT_GATT_CCC_NOTIFY;
+			peer->sync_subscribe_params.value_handle = peer->sync_value_handle;
+			peer->sync_subscribe_params.ccc_handle = attr->handle;
+
+			printk("Subscribing TIME_SYNC: value_handle=%u ccc_handle=%u\n",
+			       peer->sync_subscribe_params.value_handle,
+			       peer->sync_subscribe_params.ccc_handle);
+
+			int sub_err = bt_gatt_subscribe(conn, &peer->sync_subscribe_params);
+			if (sub_err && sub_err != -EALREADY) {
+				printk("Subscribe TIME_SYNC failed (err %d)\n", sub_err);
+				bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+				return BT_GATT_ITER_STOP;
+			}
+			printk("Subscribed to TIME_SYNC notifications\n");
+			peer->desc_target_kind = DESC_TARGET_NONE;
+			send_time_sync(peer);
+			k_work_schedule(&time_sync_work, K_MSEC(200));
+			return BT_GATT_ITER_STOP;
+		}
+
+		printk("Unexpected descriptor target %d\n", peer->desc_target_kind);
 		return BT_GATT_ITER_STOP;
 	}
 
@@ -536,7 +914,7 @@ static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
 {
 	atomic_inc(&scan_reports);
 	char addr_str[BT_ADDR_LE_STR_LEN];
-	int err;
+	int err = 0;
 
 	bt_addr_le_to_str(addr, addr_str, sizeof(addr_str));
 
@@ -641,11 +1019,22 @@ static void referee_connected(struct bt_conn *conn, uint8_t err)
 	peer->connecting = false;
 
 	/* Start service discovery */
-	peer->subscribe_params.value_handle = 0U;
-	peer->subscribe_params.ccc_handle = 0U;
+	peer->press_subscribe_params.value_handle = 0U;
+	peer->press_subscribe_params.ccc_handle = 0U;
+	peer->sync_subscribe_params.value_handle = 0U;
+	peer->sync_subscribe_params.ccc_handle = 0U;
+	peer->press_chrc_handle = 0U;
 	peer->press_value_handle = 0U;
+	peer->sync_chrc_handle = 0U;
+	peer->sync_value_handle = 0U;
 	peer->svc_start_handle = 0U;
 	peer->svc_end_handle = 0U;
+	peer->sync_ready = false;
+	peer->best_rtt_ms = UINT32_MAX;
+	peer->offset_ms = 0;
+	peer->sync_seq = 0;
+	peer->last_sync_tx_ms = 0;
+	peer->sync_rsp_count = 0;
 
 	peer->discover_svc_params.uuid = BT_UUID_GAME_BUTTON_SERVICE;
 	peer->discover_svc_params.func = discover_func;
@@ -685,16 +1074,14 @@ BT_CONN_CB_DEFINE(referee_callbacks) = {
 
 static int setup_referee_central(void)
 {
-	int err;
-
 	printk("Setting up Referee central...\n");
 	printk("About to start BLE scanning...\n");
 	
 	printk("Max buttons to connect: %d\n", CONFIG_GAME_BUTTON_MAX_BUTTONS);
 
 	/* Start scanning */
-	start_referee_scan();
-	if (!scanning) {
+	int err = start_referee_scan();
+	if (err) {
 		printk("ERROR: Scanning failed to start (err %d)\n", err);
 		return err;
 	}
@@ -708,7 +1095,7 @@ static int setup_referee_central(void)
 
 int main(void)
 {
-	int err;
+	int err = 0;
 
 #if defined(CONFIG_UART_CONSOLE) && defined(DT_CHOSEN_zephyr_console)
 	const struct device *const dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));

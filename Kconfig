@@ -52,4 +52,40 @@ config GAME_BUTTON_ID2_LABEL
 	  Human-friendly label printed by the Referee when it receives notifications
 	  from a button with ID=2.
 
+config GAME_BUTTON_TIME_SYNC_PERIOD_MS
+	int "Time sync period (ms)"
+	default 1000
+	range 50 10000
+	depends on GAME_BUTTON_ROLE_REFEREE
+	help
+	  How often the Referee sends a TIME_SYNC request to each connected button.
+	  Smaller values track latency/jitter better, but increase BLE traffic.
+
+config GAME_BUTTON_DECISION_WINDOW_MS
+	int "Contest decision window (ms)"
+	default 80
+	range 10 500
+	depends on GAME_BUTTON_ROLE_REFEREE
+	help
+	  After the first press is received, the Referee waits this long to collect
+	  other nearly-simultaneous presses and selects the winner using time-sync.
+
+config GAME_BUTTON_TIE_THRESHOLD_MS
+	int "Tie threshold (ms)"
+	default 20
+	range 0 200
+	depends on GAME_BUTTON_ROLE_REFEREE
+	help
+	  If the difference between the best two estimated referee-times is <= this
+	  threshold, the result is treated as a tie.
+
+config GAME_BUTTON_LOCKOUT_MS
+	int "Lockout after result (ms)"
+	default 2000
+	range 0 60000
+	depends on GAME_BUTTON_ROLE_REFEREE
+	help
+	  After a WINNER/TIE is declared, ignore any new presses for this long to
+	  prevent late presses from starting a new contest.
+
 source "Kconfig.zephyr"
